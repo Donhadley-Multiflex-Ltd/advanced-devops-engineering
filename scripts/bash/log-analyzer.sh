@@ -4,7 +4,7 @@
 # Log Analyzer Tool
 # Purpose:
 #   Analyze Linux logs for operational events and recurring messages.
-# Jira: DEVOPS-012 (Parent: DEVOPS-011)
+# Jira: DEVOPS-012-F (Parent: DEVOPS-012)
 # Usage: ./scripts/bash/log-analyzer.sh <log-file> [search-pattern]
 # ==========================================================
 
@@ -16,12 +16,10 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-# Disable ANSI colors when output is redirected or NO_COLOR is set.
 if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
     RED='' GREEN='' YELLOW='' BLUE='' NC=''
 fi
 
-# Configuration variables
 LOG_FILE=""
 SEARCH_PATTERN=""
 TOP_MESSAGES_LIMIT=10
@@ -31,24 +29,29 @@ TOTAL_LINES=0
 ERROR_COUNT=0
 WARNING_COUNT=0
 FAILURE_COUNT=0
+RELEVANT_COUNT=0
 
-# Pattern definitions (case-insensitive line matching)
+# Count matching lines, not occurrences of individual words.
 ERROR_PATTERN='error'
 WARNING_PATTERN='warn(ing)?'
 FAILURE_PATTERN='fail(ed|ure|ing)?|denied|permission denied|unauthorized'
-RELEVANT_PATTERN='error|warn(ing)?|fail(ed|ure|ing)?|denied|permission denied|unauthorized'
-
-# Functions
+RELEVANT_PATTERN="$ERROR_PATTERN|$WARNING_PATTERN|$FAILURE_PATTERN"
 
 show_help() {
     printf 'Usage: %s <log-file> [search-pattern]\n' "$0"
     printf '       %s -h|--help\n' "$0"
-    printf '\nAnalyze Linux text log files in read-only mode and generate an operational report.\n'
+    printf '\nAnalyze Linux text log files in read-only mode.\n'
+    printf 'Default categories use case-insensitive whole-word matching.\n'
+    printf 'Optional search-pattern is a case-insensitive, single-line literal string (not a regex).\n'
+    printf 'An omitted or empty search-pattern runs default analysis only.\n'
+    printf 'Empty readable files are valid. One log entry is one input line.\n'
     printf '\nExit Codes:\n'
-    printf '  0  Success\n'
-    printf '  1  Unexpected processing or execution failure\n'
-    printf '  2  Invalid arguments, missing file, non-regular file, unreadable file, or empty file\n'
-    printf '\nExample:\n  %s tests/logs/sample.log "timeout|connection refused"\n' "$0"
+    printf '  0  Successful validation and analysis (including no matches)\n'
+    printf '  1  Processing or execution failure\n'
+    printf '  2  Invalid arguments, missing file, non-regular file, or unreadable file\n'
+    printf '\nExamples:\n  %s tests/logs/sample.log\n' "$0"
+    printf '  %s tests/logs/sample.log "database"\n' "$0"
+    printf '  %s tests/logs/sample.log "access denied"\n' "$0"
 }
 
 parse_arguments() {
@@ -77,60 +80,90 @@ parse_arguments() {
 
     LOG_FILE="$1"
     SEARCH_PATTERN="${2:-}"
+    if [[ "$SEARCH_PATTERN" == *$'\n'* ]]; then
+        printf '[ERROR] Custom search pattern must be a single line.\n' >&2
+        return 2
+    fi
 }
 
 validate_log_file() {
-    if [[ -z "${LOG_FILE:-}" ]]; then
-        printf '%b[ERROR] Log file path is empty.%b\n' "$RED" "$NC" >&2
+    if [[ -z "$LOG_FILE" ]]; then
+        printf '[ERROR] Log file path is empty.\n' >&2
         return 2
     fi
 
-    if [[ ! -f "$LOG_FILE" ]]; then
-        if [[ -d "$LOG_FILE" ]]; then
-            printf '%b[ERROR] Path is a directory, not a regular file: %s%b\n' "$RED" "$LOG_FILE" "$NC" >&2
-        elif [[ -L "$LOG_FILE" ]]; then
-            printf '%b[ERROR] Log file is a broken symbolic link: %s%b\n' "$RED" "$LOG_FILE" "$NC" >&2
+    if [[ ! -e "$LOG_FILE" ]]; then
+        if [[ -L "$LOG_FILE" ]]; then
+            printf '[ERROR] Symbolic link target does not exist or cannot be accessed: %s\n' "$LOG_FILE" >&2
         else
-            printf '%b[ERROR] Log file does not exist or is not a regular file: %s%b\n' "$RED" "$LOG_FILE" "$NC" >&2
+            printf '[ERROR] Log file does not exist or cannot be accessed: %s\n' "$LOG_FILE" >&2
         fi
         return 2
     fi
 
+    if [[ ! -f "$LOG_FILE" ]]; then
+        printf '[ERROR] Path is not a regular file: %s\n' "$LOG_FILE" >&2
+        return 2
+    fi
+
     if [[ ! -r "$LOG_FILE" ]]; then
-        printf '%b[ERROR] Log file is not readable: %s%b\n' "$RED" "$LOG_FILE" "$NC" >&2
+        printf '[ERROR] Log file is not readable: %s\n' "$LOG_FILE" >&2
         return 2
     fi
 
     if [[ ! -s "$LOG_FILE" ]]; then
-        printf '%b[ERROR] Log file is empty: %s%b\n' "$RED" "$LOG_FILE" "$NC" >&2
-        return 2
+        printf '%b[INFO] Log file is empty.%b\n' "$BLUE" "$NC"
     fi
 
     return 0
 }
 
-display_file_information() {
-    local line_count byte_count
+# Normalize only grep's documented no-match status (1) to success.
+# Any other grep failure must propagate as a processing error.
+# Options are supplied by our own functions, not directly by the user.
+grep_checked() {
+    local rc
+    if grep "$@"; then
+        return 0
+    else
+        rc=$?
+    fi
 
-    line_count="$(wc -l < "$LOG_FILE")" || return 1
-    byte_count="$(wc -c < "$LOG_FILE")" || return 1
+    if (( rc == 1 )); then
+        return 0
+    fi
 
-    printf '%b--- Log File Information ---%b\n' "$BLUE" "$NC"
-    printf 'Path:       %s\n' "$LOG_FILE"
-    printf 'Size:       %s bytes\n' "$byte_count"
-    printf 'Line Count: %s\n\n' "$line_count"
+    printf '[ERROR] grep failed while processing %s (exit %s).\n' "$LOG_FILE" "$rc" >&2
+    return 1
 }
 
 count_matching_lines() {
     local pattern="$1"
     local count
 
-    count="$(grep -ciE "$pattern" "$LOG_FILE")" || count=0
+    # grep -c prints 0 even when its exit status is 1 (no matches).
+    count="$(grep_checked -aEiwc -- "$pattern" "$LOG_FILE")" || return 1
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+        printf '[ERROR] Invalid count returned for pattern: %s\n' "$pattern" >&2
+        return 1
+    fi
     printf '%s\n' "$count"
 }
 
+display_file_information() {
+    local byte_count
+
+    # awk counts the final record even when it has no trailing newline.
+    TOTAL_LINES="$(awk 'END {print NR+0}' < "$LOG_FILE")" || return 1
+    byte_count="$(wc -c < "$LOG_FILE")" || return 1
+
+    printf '%b--- Log File Information ---%b\n' "$BLUE" "$NC"
+    printf 'Path:       %s\n' "$LOG_FILE"
+    printf 'Size:       %s bytes\n' "$byte_count"
+    printf 'Line Count: %s\n\n' "$TOTAL_LINES"
+}
+
 analyze_errors() {
-    TOTAL_LINES="$(wc -l < "$LOG_FILE")" || return 1
     ERROR_COUNT="$(count_matching_lines "$ERROR_PATTERN")" || return 1
 
     printf '%b--- Entry Counts ---%b\n' "$BLUE" "$NC"
@@ -145,50 +178,60 @@ analyze_warnings() {
 
 analyze_failures() {
     FAILURE_COUNT="$(count_matching_lines "$FAILURE_PATTERN")" || return 1
-    printf 'Failed / Denied Entries: %s\n\n' "$FAILURE_COUNT"
+    RELEVANT_COUNT="$(count_matching_lines "$RELEVANT_PATTERN")" || return 1
+    printf 'Failed / Denied Entries: %s\n' "$FAILURE_COUNT"
+    printf 'Distinct Matching Lines: %s\n\n' "$RELEVANT_COUNT"
 }
 
-analyze_custom_pattern() {
-    printf '%b--- Custom Pattern Analysis: %s ---%b\n' "$BLUE" "$SEARCH_PATTERN" "$NC"
+# Read the entire ranked stream to avoid SIGPIPE from head under pipefail.
+rank_messages() {
+    LC_ALL=C sort \
+        | uniq -c \
+        | LC_ALL=C sort -nr \
+        | awk -v limit="$TOP_MESSAGES_LIMIT" 'NR <= limit'
+}
 
-    local matches match_count ranked
-    matches="$(grep -iE -- "$SEARCH_PATTERN" "$LOG_FILE")" || matches=""
+# Use a temporary snapshot of the matching lines so the displayed count
+# and output agree even if the original log changes between operations.
+analyze_custom_pattern() (
+    local matches_file match_count
 
-    if [[ -z "$matches" ]]; then
-        printf 'Custom Pattern Matches:  0\n'
-        printf 'No lines matched pattern: %s\n\n' "$SEARCH_PATTERN"
+    matches_file="$(mktemp)" || return 1
+    trap 'rm -f -- "$matches_file"' EXIT
+
+    grep_checked -aFi -- "$SEARCH_PATTERN" "$LOG_FILE" > "$matches_file" || return 1
+    match_count="$(awk 'END {print NR+0}' < "$matches_file")" || return 1
+    if [[ ! "$match_count" =~ ^[0-9]+$ ]]; then
+        printf '[ERROR] Invalid custom-pattern count.\n' >&2
+        return 1
+    fi
+
+    printf '%b===== Custom Pattern Analysis =====%b\n' "$BLUE" "$NC" || return 1
+    printf 'Search Pattern: %s\n' "$SEARCH_PATTERN" || return 1
+    printf 'Matching Entries: %s\n' "$match_count" || return 1
+
+    if (( match_count == 0 )); then
+        printf '[INFO] No entries match the supplied pattern.\n\n' || return 1
         return 0
     fi
 
-    match_count="$(printf '%s\n' "$matches" | wc -l | awk '{print $1}')" || return 1
-    ranked="$(
-        printf '%s\n' "$matches" \
-            | awk '{$1=$1; if (length($0) > 0) print}' \
-            | sort \
-            | uniq -c \
-            | sort -nr \
-            | head -n "$TOP_MESSAGES_LIMIT"
-    )" || return 1
-
-    printf 'Custom Pattern Matches:  %s\n' "$match_count"
-    printf 'Top Matching Lines:\n%s\n\n' "$ranked"
-}
+    cat -- "$matches_file" || return 1
+    printf '\n' || return 1
+)
 
 identify_frequent_messages() {
     printf '%b--- Frequently Occurring Relevant Messages (Top %s) ---%b\n' "$BLUE" "$TOP_MESSAGES_LIMIT" "$NC"
 
     local ranked
+    # Preserve the existing timestamp/PID/whitespace normalization rules.
     ranked="$(
-        grep -iE "$RELEVANT_PATTERN" "$LOG_FILE" \
+        grep_checked -aEiw -- "$RELEVANT_PATTERN" "$LOG_FILE" \
             | sed -E 's/^[A-Z][a-z]{2}[[:space:]]+[0-9]{1,2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[[:space:]]+//' \
             | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?[[:space:]]+//' \
             | sed -E 's/\[pid[[:space:]]*[0-9]+\]//gi; s/\[[0-9]+\]//g; s/pid=[0-9]+/pid=<id>/gi' \
             | awk '{$1=$1; if (length($0) > 0) print}' \
-            | sort \
-            | uniq -c \
-            | sort -nr \
-            | head -n "$TOP_MESSAGES_LIMIT"
-    )" || true
+            | rank_messages
+    )" || return 1
 
     if [[ -z "$ranked" ]]; then
         printf 'No recurring relevant messages found.\n\n'
@@ -202,7 +245,7 @@ display_recent_events() {
     printf '%b--- Recent Relevant Events (Last %s) ---%b\n' "$BLUE" "$RECENT_EVENTS_LIMIT" "$NC"
 
     local recent
-    recent="$(grep -iE "$RELEVANT_PATTERN" "$LOG_FILE" | tail -n "$RECENT_EVENTS_LIMIT")" || true
+    recent="$(grep_checked -aEiw -- "$RELEVANT_PATTERN" "$LOG_FILE" | tail -n "$RECENT_EVENTS_LIMIT")" || return 1
 
     if [[ -z "$recent" ]]; then
         printf 'No relevant error, warning, or failure events found.\n\n'
@@ -213,57 +256,51 @@ display_recent_events() {
 }
 
 print_summary() {
-    local relevant_total severity
-
-    relevant_total=$((ERROR_COUNT + WARNING_COUNT + FAILURE_COUNT))
+    local category_total severity
+    category_total=$((ERROR_COUNT + WARNING_COUNT + FAILURE_COUNT))
 
     if (( ERROR_COUNT > 0 || FAILURE_COUNT > 0 )); then
         severity="${RED}Action recommended: errors or failed/denied operations were detected.${NC}"
     elif (( WARNING_COUNT > 0 )); then
         severity="${YELLOW}Monitor: warnings were detected with no error or failure lines.${NC}"
     else
-        severity="${GREEN}Healthy: no errors, warnings, or failed/denied lines detected.${NC}"
+        severity="${GREEN}No matching error, warning, or failure lines detected.${NC}"
     fi
 
     printf '%b--- Overall Analysis Summary ---%b\n' "$BLUE" "$NC"
     printf 'Analyzed %s log entries across %s.\n' "$TOTAL_LINES" "$LOG_FILE"
-    printf 'Matched %s error, %s warning, and %s failed/denied entries (%s category matches total; lines may overlap across categories).\n' \
-        "$ERROR_COUNT" "$WARNING_COUNT" "$FAILURE_COUNT" "$relevant_total"
+    printf 'Matched %s error, %s warning, and %s failed/denied entries.\n' \
+        "$ERROR_COUNT" "$WARNING_COUNT" "$FAILURE_COUNT"
+    printf 'Distinct matching lines: %s\n' "$RELEVANT_COUNT"
+    printf 'Category matches total: %s (lines may overlap across categories).\n' "$category_total"
     printf 'Status: %b\n' "$severity"
 }
 
+processing_error() {
+    printf '[ERROR] %s failed; analysis did not complete successfully.\n' "$1" >&2
+}
+
 main() {
-    local rc=0
-
-    parse_arguments "$@"
-    rc=$?
-    if (( rc != 0 )); then
-        return "$rc"
-    fi
-
-    validate_log_file
-    rc=$?
-    if (( rc != 0 )); then
-        return "$rc"
-    fi
+    parse_arguments "$@" || return 2
+    validate_log_file || return 2
 
     printf '%b========================================%b\n' "$BLUE" "$NC"
     printf '%b          Linux Log Analyzer            %b\n' "$BLUE" "$NC"
     printf '%b========================================%b\n' "$BLUE" "$NC"
     printf 'Log File: %s\n\n' "$LOG_FILE"
 
-    display_file_information || return 1
-    analyze_errors || return 1
-    analyze_warnings || return 1
-    analyze_failures || return 1
+    display_file_information || { processing_error 'File information'; return 1; }
+    analyze_errors || { processing_error 'Error counting'; return 1; }
+    analyze_warnings || { processing_error 'Warning counting'; return 1; }
+    analyze_failures || { processing_error 'Failure/relevant-line counting'; return 1; }
 
     if [[ -n "$SEARCH_PATTERN" ]]; then
-        analyze_custom_pattern || return 1
+        analyze_custom_pattern || { processing_error 'Custom pattern analysis'; return 1; }
     fi
 
-    identify_frequent_messages || return 1
-    display_recent_events || return 1
-    print_summary || return 1
+    identify_frequent_messages || { processing_error 'Frequency analysis'; return 1; }
+    display_recent_events || { processing_error 'Recent-event analysis'; return 1; }
+    print_summary || { processing_error 'Summary reporting'; return 1; }
 
     return 0
 }
